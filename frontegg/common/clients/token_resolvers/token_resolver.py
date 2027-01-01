@@ -5,7 +5,7 @@ from typing import List, Optional, Union, TypeVar, Generic
 from frontegg.common.clients.types import IEntity, IEntityWithRoles, IValidateTokenOptions, TokenTypes
 from frontegg.helpers.logger import logger
 from frontegg.helpers.retry import retry
-from frontegg.helpers.exceptions import UnauthorizedException, UnauthenticatedException
+from frontegg.helpers.exceptions import InvalidSignatureException, UnauthorizedException, UnauthenticatedException
 
 T = TypeVar('T', bound=IEntity)
 
@@ -70,6 +70,9 @@ class TokenResolver(Generic[T], abc.ABC):
         try:
             decoded = self.__get_jwt_data(token, public_key)
             return decoded
+        except jwt.exceptions.InvalidSignatureError as e:
+            logger.info('Failed to verify jwt - {}'.format(e))
+            raise InvalidSignatureException()
         except jwt.exceptions.DecodeError as e:
             logger.info('Failed to verify jwt - {}'.format(e))
             raise UnauthenticatedException()

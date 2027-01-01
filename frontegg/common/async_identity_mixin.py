@@ -2,7 +2,7 @@ import asyncio
 
 import jwt
 import os
-from jwt import InvalidTokenError
+from jwt import InvalidSignatureError, InvalidTokenError
 from typing import Optional
 
 from frontegg.common import FronteggAsyncAuthenticator
@@ -10,9 +10,10 @@ from frontegg.common.clients.token_resolvers.async_access_token_resolver import 
 from frontegg.common.clients.token_resolvers.async_authorization_token_resolver import AuthorizationJWTAsyncResolver
 from frontegg.helpers.frontegg_urls import frontegg_urls
 from frontegg.helpers.logger import logger
+from frontegg.helpers.public_key_cache import PublicKeyCache
 from frontegg.helpers.retry import retry
 from frontegg.common.clients.types import AuthHeaderType, IValidateTokenOptions
-from frontegg.helpers.exceptions import UnauthenticatedException
+from frontegg.helpers.exceptions import InvalidSignatureException, UnauthenticatedException
 
 jwt_decode_retry = os.environ.get('FRONTEGG_JWT_DECODE_RETRY') or '1'
 jwt_decode_retry = int(jwt_decode_retry)
@@ -21,29 +22,34 @@ jwt_decode_retry_delay = float(jwt_decode_retry_delay) / 1000
 
 
 class IdentityAsyncClientMixin:
-    __publicKey = None
     __tokenResolvers = []
     def __init__(self, async_authenticator: FronteggAsyncAuthenticator):
         self.__async_authenticator = async_authenticator
         self.__tokenResolvers = [AuthorizationJWTAsyncResolver(), AccessTokenAsyncResolver(async_authenticator)]
+        self.__public_key_cache = PublicKeyCache()
+        self.__public_key_lock = asyncio.Lock()
 
-    async def get_public_key(self) -> str:
-        if self.__publicKey:
-            return self.__publicKey
+    async def get_public_key(self) -> Optional[str]:
+        if self.__public_key_cache.key:
+            return self.__public_key_cache.key
 
-        logger.info('could not find public key locally, will fetch public key')
-        reties = 0
-        while reties < 10:
-            try:
-                self.__publicKey = await self.fetch_public_key()
-                return self.__publicKey
-            except Exception as e:
-                reties = reties + 1
-                logger.error(
-                    'could not get public key from frontegg, retry number - ' + str(reties) + ', ' + str(e))
-                await asyncio.sleep(1)
+        return await self.__refresh_public_key(None)
 
-        logger.error('failed to get public key in all retries')
+    async def __refresh_public_key(self, rejected_key: Optional[str]) -> Optional[str]:
+        async with self.__public_key_lock:
+            if self.__public_key_cache.key == rejected_key and self.__public_key_cache.can_fetch():
+                await self.__fetch_into_cache()
+
+            return self.__public_key_cache.key
+
+    async def __fetch_into_cache(self) -> None:
+        logger.info('will fetch public key')
+        try:
+            public_key = await self.fetch_public_key()
+            self.__public_key_cache.store(public_key)
+        except Exception as e:
+            self.__public_key_cache.record_failure()
+            logger.error('could not get public key from frontegg, ' + str(e))
 
     async def fetch_public_key(self) -> str:
         if self.__async_authenticator.should_refresh_vendor_token:
@@ -67,11 +73,9 @@ class IdentityAsyncClientMixin:
             except:
                 logger.error("Failed to extract token - ", token)
 
-        public_key = None
-        try:
-            public_key = await self.get_public_key()
-        except:
-            logger.error("Failed to get public key - ")
+        public_key = await self.get_public_key()
+        if not public_key:
+            logger.error("Failed to get public key")
             raise UnauthenticatedException()
 
         resolver = None
@@ -83,8 +87,14 @@ class IdentityAsyncClientMixin:
             logger.error("Failed to find token resolver")
             raise UnauthenticatedException()
 
-        entity = await resolver.validate_token(token, public_key, options)
-        return entity
+        try:
+            return await resolver.validate_token(token, public_key, options)
+        except InvalidSignatureException:
+            refreshed_key = await self.__refresh_public_key(public_key)
+            if refreshed_key == public_key:
+                raise
+
+        return await resolver.validate_token(token, refreshed_key, options)
 
     async def decode_jwt(self, authorization_header, verify: Optional[bool] = True):
         if not authorization_header:
@@ -94,7 +104,16 @@ class IdentityAsyncClientMixin:
         jwt_token = authorization_header.replace('Bearer ', '')
         public_key = await self.get_public_key()
         logger.debug('got public key' + str(public_key))
-        decoded = self.__get_jwt_data(jwt_token, verify, public_key)
+        if verify and not public_key:
+            raise UnauthenticatedException()
+
+        try:
+            decoded = self.__get_jwt_data(jwt_token, verify, public_key)
+        except InvalidSignatureError:
+            refreshed_key = await self.__refresh_public_key(public_key)
+            if refreshed_key == public_key:
+                raise
+            decoded = self.__get_jwt_data(jwt_token, verify, refreshed_key)
         logger.info('jwt was decoded successfully')
         logger.debug('JWT value - ' + str(decoded))
         return decoded

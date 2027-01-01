@@ -1,15 +1,17 @@
 import jwt
 import os
-from jwt import InvalidTokenError
+import threading
+from jwt import InvalidSignatureError, InvalidTokenError
 from typing import Optional
 from frontegg.helpers.frontegg_urls import frontegg_urls
 from frontegg.helpers.logger import logger
+from frontegg.helpers.public_key_cache import PublicKeyCache
 from frontegg.helpers.retry import retry
 from frontegg.common.clients.token_resolvers.authorization_header_resolver import AuthorizationJWTResolver
 from frontegg.common.clients.token_resolvers.access_token_resolver import AccessTokenResolver
 from frontegg.common.clients.types import AuthHeaderType, IValidateTokenOptions
 from frontegg.common import FronteggAuthenticator
-from frontegg.helpers.exceptions import UnauthenticatedException
+from frontegg.helpers.exceptions import InvalidSignatureException, UnauthenticatedException
 
 
 jwt_decode_retry = os.environ.get('FRONTEGG_JWT_DECODE_RETRY') or '1'
@@ -19,29 +21,35 @@ jwt_decode_retry_delay = float(jwt_decode_retry_delay) / 1000
 
 
 class IdentityClientMixin:
-    __publicKey = None
     __tokenResolvers = []
 
     def __init__(self, authenticator: FronteggAuthenticator):
         self.__authenticator = authenticator;
         self.__tokenResolvers = [AuthorizationJWTResolver(), AccessTokenResolver(authenticator)]
+        self.__public_key_cache = PublicKeyCache()
+        self.__public_key_lock = threading.Lock()
 
-    def get_public_key(self) -> str:
-        if self.__publicKey:
-            return self.__publicKey
+    def get_public_key(self) -> Optional[str]:
+        if self.__public_key_cache.key:
+            return self.__public_key_cache.key
 
-        logger.info('could not find public key locally, will fetch public key')
-        reties = 0
-        while reties < 10:
-            try:
-                self.__publicKey = self.fetch_public_key()
-                return self.__publicKey
-            except Exception as e:
-                reties = reties + 1
-                logger.error(
-                    'could not get public key from frontegg, retry number - ' + str(reties) + ', ' + str(e))
+        return self.__refresh_public_key(None)
 
-        logger.error('failed to get public key in all retries')
+    def __refresh_public_key(self, rejected_key: Optional[str]) -> Optional[str]:
+        with self.__public_key_lock:
+            if self.__public_key_cache.key == rejected_key and self.__public_key_cache.can_fetch():
+                self.__fetch_into_cache()
+
+            return self.__public_key_cache.key
+
+    def __fetch_into_cache(self) -> None:
+        logger.info('will fetch public key')
+        try:
+            public_key = self.fetch_public_key()
+            self.__public_key_cache.store(public_key)
+        except Exception as e:
+            self.__public_key_cache.record_failure()
+            logger.error('could not get public key from frontegg, ' + str(e))
 
     def fetch_public_key(self) -> str:
         if self.__authenticator.should_refresh_vendor_token:
@@ -65,11 +73,9 @@ class IdentityClientMixin:
             except:
                 logger.error("Failed to extract token - ", token)
 
-        public_key = None
-        try:
-            public_key = self.get_public_key()
-        except:
-            logger.error("Failed to get public key - ")
+        public_key = self.get_public_key()
+        if not public_key:
+            logger.error("Failed to get public key")
             raise UnauthenticatedException()
 
         resolver = None
@@ -81,8 +87,14 @@ class IdentityClientMixin:
             logger.error("Failed to find token resolver")
             raise UnauthenticatedException()
 
-        entity = resolver.validate_token(token, public_key, options)
-        return entity
+        try:
+            return resolver.validate_token(token, public_key, options)
+        except InvalidSignatureException:
+            refreshed_key = self.__refresh_public_key(public_key)
+            if refreshed_key == public_key:
+                raise
+
+        return resolver.validate_token(token, refreshed_key, options)
 
     def decode_jwt(self, authorization_header, verify: Optional[bool] = True):
         if not authorization_header:
@@ -92,7 +104,16 @@ class IdentityClientMixin:
         jwt_token = authorization_header.replace('Bearer ', '')
         public_key = self.get_public_key()
         logger.debug('got public key' + str(public_key))
-        decoded = self.__get_jwt_data(jwt_token, verify, public_key)
+        if verify and not public_key:
+            raise UnauthenticatedException()
+
+        try:
+            decoded = self.__get_jwt_data(jwt_token, verify, public_key)
+        except InvalidSignatureError:
+            refreshed_key = self.__refresh_public_key(public_key)
+            if refreshed_key == public_key:
+                raise
+            decoded = self.__get_jwt_data(jwt_token, verify, refreshed_key)
         logger.info('jwt was decoded successfully')
         logger.debug('JWT value - ' + str(decoded))
         return decoded
