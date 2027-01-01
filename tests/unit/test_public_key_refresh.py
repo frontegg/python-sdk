@@ -18,6 +18,7 @@ from frontegg.common import (
 from frontegg.common.clients.types import AuthHeaderType
 from frontegg.helpers import public_key_cache
 from frontegg.helpers.exceptions import UnauthenticatedException, UnauthorizedException
+from tests.conftest import create_key_set
 
 
 def _create_key_pair():
@@ -33,9 +34,9 @@ NEW_PRIVATE_KEY, NEW_PUBLIC_KEY = _create_key_pair()
 UNKNOWN_PRIVATE_KEY, _ = _create_key_pair()
 
 
-def _create_token(private_key, expires_in=3600):
+def _create_token(private_key, expires_in=3600, kid="vendor"):
     payload = {"sub": "user-123", "type": "userToken", "roles": ["viewer"], "exp": int(time.time()) + expires_in}
-    return jwt.encode(payload, private_key, algorithm="RS256")
+    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": kid} if kid else None)
 
 
 class _Clock:
@@ -48,7 +49,7 @@ class _Clock:
 
 class _KeyEndpoint:
     def __init__(self):
-        self.key = OLD_PUBLIC_KEY
+        self.key_set = create_key_set(OLD_PUBLIC_KEY)
         self.error = None
         self.calls = 0
 
@@ -56,7 +57,7 @@ class _KeyEndpoint:
         self.calls += 1
         if self.error:
             raise self.error
-        return self.key
+        return self.key_set
 
 
 class _SyncDriver:
@@ -67,7 +68,7 @@ class _SyncDriver:
             time.sleep(0.01)
             return endpoint.respond()
 
-        self.client.fetch_public_key = fetch
+        self.client.fetch_key_set = fetch
 
     def validate(self, token, options=None):
         return self.client.validate_identity_on_token(token, options, AuthHeaderType.JWT.value)
@@ -98,7 +99,7 @@ class _AsyncDriver:
             await asyncio.sleep(0.01)
             return endpoint.respond()
 
-        self.client.fetch_public_key = fetch
+        self.client.fetch_key_set = fetch
 
     def validate(self, token, options=None):
         return asyncio.run(self.client.validate_identity_on_token(token, options, AuthHeaderType.JWT.value))
@@ -137,7 +138,7 @@ def driver(request, clock, endpoint, fake_vendor_session, fake_async_vendor_sess
 @pytest.fixture
 def replaced_key(driver, clock, endpoint):
     driver.validate(_create_token(OLD_PRIVATE_KEY))
-    endpoint.key = NEW_PUBLIC_KEY
+    endpoint.key_set = create_key_set(NEW_PUBLIC_KEY)
     clock.now += 30
 
 
@@ -194,13 +195,18 @@ def test_other_failures_do_not_refresh(driver, endpoint, replaced_key, token, op
 
 
 @pytest.mark.parametrize(
-    "error, key",
-    [(RuntimeError("HTTP 500"), None), (None, None), (None, "maintenance")],
-    ids=["error", "empty-key", "malformed-key"],
+    "error, key_set",
+    [
+        (RuntimeError("HTTP 500"), None),
+        (None, {}),
+        (None, {"keys": []}),
+        (None, {"keys": [{"kty": "RSA", "kid": "vendor"}]}),
+    ],
+    ids=["error", "no-key-set", "empty-key-set", "malformed-key"],
 )
-def test_failed_refresh_keeps_last_good_key(driver, clock, endpoint, replaced_key, error, key):
+def test_failed_refresh_keeps_last_good_key(driver, clock, endpoint, replaced_key, error, key_set):
     endpoint.error = error
-    endpoint.key = key
+    endpoint.key_set = key_set
     new_token = _create_token(NEW_PRIVATE_KEY)
 
     for _ in range(2):
@@ -210,7 +216,7 @@ def test_failed_refresh_keeps_last_good_key(driver, clock, endpoint, replaced_ke
     assert endpoint.calls == 2
 
     endpoint.error = None
-    endpoint.key = NEW_PUBLIC_KEY
+    endpoint.key_set = create_key_set(NEW_PUBLIC_KEY)
     clock.now += 1
     assert driver.validate(new_token)["sub"] == "user-123"
 
@@ -243,3 +249,51 @@ def test_decode_jwt_without_any_key(driver, endpoint):
     with pytest.raises(UnauthenticatedException):
         driver.decode(token)
     assert driver.decode(token, verify=False)["sub"] == "user-123"
+
+
+@pytest.mark.parametrize(
+    "old_kid, new_kid, token_kid",
+    [("vendor", "vendor", "vendor"), ("old", "vendor", "vendor"), ("old", "new", "vendor"), ("old", "new", None)],
+    ids=["same-kid", "different-kids", "unknown-kid", "token-without-kid"],
+)
+def test_accepts_any_published_key(driver, endpoint, old_kid, new_kid, token_kid):
+    endpoint.key_set = create_key_set(OLD_PUBLIC_KEY, NEW_PUBLIC_KEY, kids=[old_kid, new_kid])
+    token = _create_token(NEW_PRIVATE_KEY, kid=token_kid)
+
+    assert driver.validate(token)["sub"] == "user-123"
+    assert driver.decode(token)["sub"] == "user-123"
+    assert endpoint.calls == 1
+
+
+def test_ignores_keys_that_cannot_verify_rs256(driver, endpoint):
+    unusable_keys = [{"kty": "AKP", "alg": "ML-DSA-65"}, {"kty": "RSA", "use": "enc"}]
+    endpoint.key_set["keys"] = unusable_keys + endpoint.key_set["keys"]
+
+    assert driver.validate(_create_token(OLD_PRIVATE_KEY))["sub"] == "user-123"
+
+
+def test_removed_key_is_rejected_when_the_keys_expire(driver, clock, endpoint):
+    old_token = _create_token(OLD_PRIVATE_KEY)
+    endpoint.key_set = create_key_set(OLD_PUBLIC_KEY, NEW_PUBLIC_KEY)
+    driver.validate(old_token)
+    endpoint.key_set = create_key_set(NEW_PUBLIC_KEY)
+
+    clock.now += 299
+    driver.validate(old_token)
+    assert endpoint.calls == 1
+
+    clock.now += 1
+    with pytest.raises(UnauthenticatedException):
+        driver.validate(old_token)
+    assert endpoint.calls == 2
+
+
+def test_expired_keys_are_reloaded_once_and_kept_on_failure(driver, clock, endpoint):
+    token = _create_token(OLD_PRIVATE_KEY)
+    driver.validate(token)
+    endpoint.error = RuntimeError("HTTP 500")
+    clock.now += 300
+
+    results = driver.validate_concurrently(token, 20)
+    assert all(result["sub"] == "user-123" for result in results)
+    assert endpoint.calls == 2
