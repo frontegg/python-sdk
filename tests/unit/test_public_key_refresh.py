@@ -193,10 +193,14 @@ def test_other_failures_do_not_refresh(driver, endpoint, replaced_key, token, op
     assert endpoint.calls == 1
 
 
-@pytest.mark.parametrize("failure", [RuntimeError("HTTP 500"), None], ids=["error", "empty-key"])
-def test_failed_refresh_keeps_last_good_key(driver, clock, endpoint, replaced_key, failure):
-    endpoint.error = failure
-    endpoint.key = None
+@pytest.mark.parametrize(
+    "error, key",
+    [(RuntimeError("HTTP 500"), None), (None, None), (None, "maintenance")],
+    ids=["error", "empty-key", "malformed-key"],
+)
+def test_failed_refresh_keeps_last_good_key(driver, clock, endpoint, replaced_key, error, key):
+    endpoint.error = error
+    endpoint.key = key
     new_token = _create_token(NEW_PRIVATE_KEY)
 
     for _ in range(2):

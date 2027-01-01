@@ -2,6 +2,8 @@ import random
 import time
 from typing import Optional
 
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
 REFRESH_COOLDOWN_SECONDS = 30
 INITIAL_FAILURE_DELAY_SECONDS = 1
 MAX_FAILURE_DELAY_SECONDS = 30
@@ -21,6 +23,7 @@ class PublicKeyCache:
     def store(self, key: Optional[str]) -> None:
         if not key:
             raise ValueError('public key is missing from the response')
+        load_pem_public_key(key.encode())
 
         self.key = key
         self.__consecutive_failures = 0
