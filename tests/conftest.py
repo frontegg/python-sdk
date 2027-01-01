@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterator, Optional
 from unittest.mock import MagicMock
 
 import jwt
+from jwt.algorithms import RSAAlgorithm
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -108,6 +109,15 @@ class _FakeResponse:
             raise RuntimeError(f"HTTP {self.status_code}")
 
 
+def create_key_set(*public_keys: str, kids=None) -> Dict[str, Any]:
+    """Build the JWKS response for the given PEM public keys."""
+    keys = []
+    for index, public_key in enumerate(public_keys):
+        json_web_key = RSAAlgorithm.to_jwk(serialization.load_pem_public_key(public_key.encode()), as_dict=True)
+        keys.append({**json_web_key, "alg": "RS256", "use": "sig", "kid": kids[index] if kids else "vendor"})
+    return {"keys": keys}
+
+
 @pytest.fixture
 def fake_vendor_session(public_key) -> Iterator[MagicMock]:
     """Patch ``FronteggAuthenticator.vendor_session_request`` so no real HTTP fires.
@@ -122,7 +132,7 @@ def fake_vendor_session(public_key) -> Iterator[MagicMock]:
     mock_session.post.return_value = _FakeResponse(
         {"token": "fake-vendor-token", "expiresIn": 3600}
     )
-    mock_session.get.return_value = _FakeResponse({"publicKey": public_key})
+    mock_session.get.return_value = _FakeResponse(create_key_set(public_key))
     mock_session.headers = {}
 
     original = mod.FronteggAuthenticator.vendor_session_request
@@ -150,7 +160,7 @@ def fake_async_vendor_session(public_key):
 
         async def get(self, url, timeout=None):
             self.get_calls.append({"url": url})
-            return _FakeResponse({"publicKey": public_key})
+            return _FakeResponse(create_key_set(public_key))
 
     fake = _AsyncFake()
     original = mod.FronteggAsyncAuthenticator.vendor_session_request

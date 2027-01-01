@@ -38,7 +38,8 @@ class FronteggUrls:
     def identity_service(self) -> Dict[str, str]:
         return {
             'base_url': self.__identity_base_url,
-            'vendor_config': urljoin(self.__identity_base_url, 'resources/configurations/v1/')
+            'vendor_config': urljoin(self.__identity_base_url, 'resources/configurations/v1/'),
+            'jwks': urljoin(self.__identity_base_url, 'resources/configurations/v1/.well-known/jwks.json')
         }
 
 

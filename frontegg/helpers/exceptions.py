@@ -13,3 +13,7 @@ class UnauthenticatedException(HttpException):
 class UnauthorizedException(HttpException):
     def __init__(self, content='Unauthorized', status_code: int = 403):
         super(UnauthorizedException, self).__init__(content, status_code)
+
+
+class InvalidSignatureException(UnauthenticatedException):
+    pass
