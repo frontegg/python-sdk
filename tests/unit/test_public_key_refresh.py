@@ -272,6 +272,13 @@ def test_ignores_keys_that_cannot_verify_rs256(driver, endpoint):
     assert driver.validate(_create_token(OLD_PRIVATE_KEY))["sub"] == "user-123"
 
 
+@pytest.mark.parametrize("malformed_key", [{}, {"n": "%", "e": "AQAB"}, {"n": 1, "e": 1}])
+def test_uses_the_valid_keys_when_another_key_is_malformed(driver, endpoint, malformed_key):
+    endpoint.key_set["keys"].insert(0, {"kty": "RSA", "kid": "vendor", **malformed_key})
+
+    assert driver.validate(_create_token(OLD_PRIVATE_KEY))["sub"] == "user-123"
+
+
 def test_removed_key_is_rejected_when_the_keys_expire(driver, clock, endpoint):
     old_token = _create_token(OLD_PRIVATE_KEY)
     endpoint.key_set = create_key_set(OLD_PUBLIC_KEY, NEW_PUBLIC_KEY)

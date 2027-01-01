@@ -6,6 +6,8 @@ import jwt
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from jwt.algorithms import RSAAlgorithm
 
+from frontegg.helpers.logger import logger
+
 KEYS_LIFETIME_SECONDS = 5 * 60
 REFRESH_COOLDOWN_SECONDS = 30
 INITIAL_FAILURE_DELAY_SECONDS = 1
@@ -18,11 +20,19 @@ class PublicKey(NamedTuple):
 
 
 def parse_key_set(key_set: dict) -> List[PublicKey]:
-    signing_keys = [key for key in key_set['keys'] if key.get('kty') == 'RSA' and key.get('use') != 'enc']
-    if not signing_keys:
-        raise ValueError('public keys are missing from the response')
+    """Malformed keys are skipped, so that they do not block the valid ones."""
+    public_keys = []
+    for key in key_set['keys']:
+        if key.get('kty') != 'RSA' or key.get('use') == 'enc':
+            continue
+        try:
+            public_keys.append(PublicKey(key.get('kid'), _to_pem(key)))
+        except Exception as e:
+            logger.warning('skipping a malformed public key, ' + str(e))
 
-    return [PublicKey(key.get('kid'), _to_pem(key)) for key in signing_keys]
+    if not public_keys:
+        raise ValueError('the response has no usable public keys')
+    return public_keys
 
 
 def _to_pem(json_web_key: dict) -> str:
